@@ -212,7 +212,10 @@ struct Offscreen {
         print("wrote \(output)")
 
         func isRed(_ p: (r: Double, g: Double, b: Double, a: Double)) -> Bool {
-            p.r > 0.6 && p.g < 0.3 && p.b < 0.3 && p.a > 0.1
+            // Relative, not an absolute threshold on `r`: a linear-encoded red reads much
+            // darker (e.g. r≈0.57) than the same colour in an sRGB-encoded format (r≈0.78), so a
+            // fixed `r > 0.6` cutoff wrongly calls a linear-format red "not red".
+            p.r > 0.3 && p.r > p.g * 2 && p.r > p.b * 2 && p.a > 0.1
         }
         func matchesBackground(_ p: (r: Double, g: Double, b: Double, a: Double)) -> Bool {
             let tolerance = 0.02
