@@ -29,3 +29,13 @@ Identical readings both ways.
 ## Result
 
 **Confirmed.** `readsDepth` true or false does not change the result.
+
+## Fixes carried over from `main`
+
+This branch's harness was rebuilt from the current, fixed `main`/`offscreen`: safe `--output`
+parsing (no crash on a missing filename), a throwing render path (no `try!`), explicit PNG export
+error handling (no `try?`), a PASS that requires the red control quad to actually render red *and*
+the hole to match a background-only corner probe, and an `isRed` check that compares channel
+ratios rather than an absolute threshold (see `findings/pixel-formats`). Re-running `readsDepth`
+true and false with the fixed harness reproduces the same BUG result both ways. See `FINDINGS.md`
+on `main` for the full writeup of the `main`/`offscreen` fixes.
