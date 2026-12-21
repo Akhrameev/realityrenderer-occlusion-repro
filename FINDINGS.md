@@ -68,18 +68,42 @@ cited in the README.
 | 6 | Plane or box occluder; distance to the quad behind it | `findings/occluder-shape-distance` | BUG for both shapes; BUG up to ~0.3 units of distance — **see caveat below** |
 | 7 | Tone mapping on/off | `findings/tone-mapping` | BUG both ways |
 | 8 | `OcclusionMaterial.readsDepth` true/false | `findings/reads-depth` | BUG both ways |
-| 9 | `ModelSortGroupComponent` with explicit pre-pass/post-pass order | `findings/sort-group` | BUG |
-| 10 | Occluder replaced by a fully-transparent unlit/PBR material with `writesDepth = true` | `findings/transparent-occluder` | BUG |
-| — | (sanity, not a README claim) normal depth testing with an opaque occluder | `findings/sanity-opaque-depth-test` | **PASS** — confirms the renderer's ordinary depth test does work; the bug is specific to `OcclusionMaterial` |
+| 9 | `ModelSortGroupComponent`: depth pre-pass/post-pass split, and a genuine explicit relative order (`--sort-order`) | `findings/sort-group` | BUG both ways — **see note below** |
+| 10 | Occluder replaced by a fully-transparent `UnlitMaterial` or `PhysicallyBasedMaterial` with `writesDepth = true` | `findings/transparent-occluder` | BUG for both material kinds |
+| — | (sanity, not a README claim) normal depth testing with an opaque occluder | `findings/sanity-opaque-depth-test` | pixel comes back **blue** (the occluder's colour), not red — confirms the renderer's ordinary depth test does work; the bug is specific to `OcclusionMaterial`. (The harness's generic verdict line prints INCONCLUSIVE here, correctly — this run isn't testing `OcclusionMaterial`, so neither BUG nor PASS applies; read the pixel value, not the verdict line. See that branch's `NOTES.md`.) |
 
-### Caveat on claim 6 (distance)
+### Note on claim 9 (sort group / order)
 
-Pushing the occluded red quad more than ~0.3 units behind the occluder moves it out of the
-camera's narrow field of view entirely in this camera setup — the probe then reads transparent
-background with nothing drawn there at all, which is a framing artifact of this test rig, not a
-re-confirmation of the claim at that distance. Distances up to ~0.3 (covering the README's own
-0.2-unit setup and a materially larger gap) do reproduce the bug. Distances beyond that were not
-informative either way and should not be read as supporting or contradicting the README.
+An earlier pass at `findings/sort-group` tested two entities in two *different* `ModelSortGroup`s
+(one `.prePass`, one `.postPass`), each with `order: 0`, and called that "an explicit sort order".
+It wasn't: per `RealityFoundation.swiftinterface`, `ModelSortGroup` is `Equatable` on `depthPass`
+alone, and `order` (an `Int32` on `ModelSortGroupComponent`) only breaks ties *within* a group —
+two entities in different groups aren't compared by `order` against each other at all. That
+configuration tests the depth pre-pass/post-pass split, not an explicit relative order. The branch
+now also tests `--sort-order`: both entities in the *same* `ModelSortGroup`, with the occluder at
+`order: 0` and the occluded quad at `order: 1` — an actual explicit relative order between the two.
+Both configurations still show the bug (BUG).
+
+### Caveat on claim 6 (distance), corrected
+
+An earlier pass at `findings/occluder-shape-distance`'s `NOTES.md` said that pushing the occluded
+red quad more than ~0.3 units behind the occluder "moves it out of the camera's narrow field of
+view entirely". That explanation was wrong, and is corrected here and in that branch's `NOTES.md`.
+The camera looks straight down -z at the origin from `(0,0,1)`; the occluded quad sits at a fixed
+lateral offset and only moves along -z. Increasing an object's distance from the camera at a fixed
+lateral offset *shrinks its projected size and moves it toward the image center* — it does not, by
+itself, push the object outside the frustum. (A quick check: at distance 0.2 the angular offset is
+atan(0.3/1.2) ≈ 14°; at distance 20 it's atan(0.3/21) ≈ 0.8° — shrinking toward dead center, never
+diverging toward the frustum's edge.) That branch's `--scanline` flag confirms this empirically: as
+`--distance` grows from 0.1 to 20, the leftmost non-transparent pixel on the probe's scanline
+climbs steadily from x=99 toward the image center (x=300) rather than disappearing abruptly, which
+is what shrinking-toward-center looks like, not leaving the frustum. What actually happened at
+distance ≥ 0.5 is that the occluded quad's projection became too small, and too close to the fixed
+probe pixel's distance from center, for the harness's single fixed probe at `(150, 300)` to land on
+it — a limitation of this harness's fixed-position probe, not a re-confirmation of the claim at
+that distance. Distances up to ~0.3 (covering the README's own 0.2-unit setup and a materially
+larger gap) do reproduce the bug and were actually confirmed; distances beyond that remain
+untested by this probe and should not be read as supporting or contradicting the README either way.
 
 ## Review findings fixed in the original repro
 
@@ -96,4 +120,23 @@ robustness bugs, fixed in this repo's initial commit:
    error) and `try?` on the PNG export (silently drops write/encode errors). Both are now handled
    explicitly and reported before exiting 2.
 
-The `findings/*` branches below were all captured from code that includes these fixes.
+**Correction:** an earlier version of this file said the `findings/*` branches below were "all
+captured from code that includes these fixes". That was false — the branches had been built from
+the instrumented harness as it existed *before* these three fixes were written, so every branch's
+harness still had the unchecked `--output` indexing, `try!`/`try?`, and the "not red → PASS"
+behaviour this section describes fixing. All eleven `findings/*` branches have since been rebuilt
+from a harness carrying the same three fixes (plus two further fixes found while doing that — see
+below) and re-run; the results in the table above are from those reruns, and each branch's
+`NOTES.md` says so explicitly.
+
+Two further issues turned up only once the fixed harness was actually run across all eleven
+branches, and are also fixed now:
+
+4. The harness's "is this red" check used a fixed `r > 0.6` threshold. That wrongly reported
+   linear-encoded pixel formats (`bgra8Unorm`, `rgba8Unorm`, `rgba16Float`, which read back
+   r≈0.57 for the same red) as `INCONCLUSIVE` ("not red"), while only the sRGB-encoded formats
+   (r≈0.78) passed. Fixed by checking that red dominates green/blue by a ratio instead of an
+   absolute level, which holds under either encoding — see `findings/pixel-formats`.
+5. `findings/transparent-occluder` tested only `UnlitMaterial`, and `findings/sort-group` tested
+   only the depth pre-pass/post-pass split, not a genuine explicit order — see claims 9 and 10
+   above and their branches' `NOTES.md` for what was added.
