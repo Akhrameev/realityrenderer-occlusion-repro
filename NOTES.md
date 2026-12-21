@@ -52,3 +52,15 @@ and the red-alone control pixel are the same reading in every run.)
 
 **Confirmed.** The background mode does not change the result — the red quad shows through
 `OcclusionMaterial` in all four background configurations the README lists.
+
+## Fixes carried over from `main`
+
+This branch's harness was rebuilt from the current, fixed `main`/`offscreen`: safe `--output`
+parsing (no crash on a missing filename), a throwing render path (no `try!`), explicit PNG export
+error handling (no `try?`), and a PASS that requires the red control quad to actually render red
+*and* the hole to match a background-only corner probe — not merely "the hole isn't red" (which a
+blank/failed render would also satisfy). Re-running all four background modes with the fixed
+harness reproduces the same BUG result in every mode; the background-only corner probe (now
+printed) also confirms each mode is actually rendering the background it claims (transparent,
+opaque green, or the pre-filled output-texture colour). See `FINDINGS.md` on `main` for the full
+writeup of those fixes and why they mattered.
