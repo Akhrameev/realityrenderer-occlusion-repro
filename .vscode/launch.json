@@ -1,0 +1,44 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:realityrenderer-occlusion-repro}",
+            "name": "Debug onscreen",
+            "target": "onscreen",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug onscreen"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:realityrenderer-occlusion-repro}",
+            "name": "Release onscreen",
+            "target": "onscreen",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release onscreen"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:realityrenderer-occlusion-repro}",
+            "name": "Debug offscreen",
+            "target": "offscreen",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug offscreen"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:realityrenderer-occlusion-repro}",
+            "name": "Release offscreen",
+            "target": "offscreen",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release offscreen"
+        }
+    ]
+}
