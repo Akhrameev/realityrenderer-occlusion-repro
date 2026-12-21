@@ -4,6 +4,11 @@
 // re-check the README's "what does not change the offscreen result" claims by exercising each
 // variable from the command line. See FINDINGS.md on `main` and this branch's NOTES.md.
 //
+// Carries the same robustness fixes as `main`'s `offscreen`: safe `--output` parsing, a throwing
+// (not `try!`) render path, explicit (not `try?`) PNG export errors, and a PASS that also requires
+// the red control quad to render red and the hole to match a background-only probe, not merely
+// "pixel isn't red".
+//
 //   swift run offscreen [flags] [--output <png>]
 //
 // Flags:
@@ -15,8 +20,9 @@
 //   --occluder=plane|box --distance=F
 //   --tonemap-off
 //   --reads-depth=true|false
-//   --sort-group
-//   --transparent-occluder
+//   --sort-group                 (two different ModelSortGroups: pre-pass on occluder, post-pass on occluded)
+//   --sort-order                 (one shared ModelSortGroup, explicit relative `order` between the two entities)
+//   --transparent-occluder --occluder-material=unlit|physical
 //   --opaque-occluder            (sanity check: not an OcclusionMaterial claim)
 import CoreGraphics
 import Foundation
@@ -26,6 +32,8 @@ import RealityKit
 
 let size = 600                      // texture is size x size pixels
 let probe = (x: 150, y: 300)        // inside both the hole and the red quad behind it
+let backgroundProbe = (x: 10, y: 10) // a corner: background only, nothing drawn there
+let centerProbe = (x: size / 2, y: size / 2) // image center, where a far-off-axis quad's projection shrinks toward
 
 @main
 @MainActor
@@ -47,9 +55,14 @@ struct Offscreen {
         let tonemapOff = arguments.contains("--tonemap-off")
         let readsDepth = flag("reads-depth").map { $0 == "true" }
         let sortGroup = arguments.contains("--sort-group")
+        let sortOrder = arguments.contains("--sort-order")
         let transparentOccluder = arguments.contains("--transparent-occluder")
+        let occluderMaterialKind = flag("occluder-material") ?? "unlit"
         let opaqueOccluder = arguments.contains("--opaque-occluder")
-        let output = flag("output") ?? arguments.firstIndex(of: "--output").map { arguments[$0 + 1] } ?? "offscreen.png"
+        guard let output = outputPath(arguments) else {
+            print("--output needs a file name after it")
+            exit(2)
+        }
 
         guard let device = MTLCreateSystemDefaultDevice() else { fatalError("No Metal device") }
         let renderer = try RealityRenderer()
@@ -84,10 +97,18 @@ struct Offscreen {
         if opaqueOccluder {
             occluderMaterial = UnlitMaterial(color: .blue)
         } else if transparentOccluder {
-            var m = UnlitMaterial(color: .red.withAlphaComponent(0))
-            m.blending = .transparent(opacity: .init(floatLiteral: 0))
-            m.writesDepth = true
-            occluderMaterial = m
+            switch occluderMaterialKind {
+            case "physical":
+                var m = PhysicallyBasedMaterial()
+                m.blending = .transparent(opacity: .init(floatLiteral: 0))
+                m.writesDepth = true
+                occluderMaterial = m
+            default:
+                var m = UnlitMaterial(color: .red.withAlphaComponent(0))
+                m.blending = .transparent(opacity: .init(floatLiteral: 0))
+                m.writesDepth = true
+                occluderMaterial = m
+            }
         } else {
             occluderMaterial = occlusion
         }
@@ -97,8 +118,17 @@ struct Offscreen {
         let holeAlone = quad(x: 0, z: 0, shape: occluderShape, occluderMaterial)
         let redAlone = quad(x: 0.3, z: 0, red)
         if sortGroup {
+            // Two different groups (different depthPass): "order" only breaks ties within the
+            // same group, so this tests the depth pre-pass/post-pass split, not an explicit
+            // relative order between these two entities.
             occludedPair.components.set(ModelSortGroupComponent(group: ModelSortGroup(depthPass: .postPass), order: 0))
             occluderInFront.components.set(ModelSortGroupComponent(group: ModelSortGroup(depthPass: .prePass), order: 0))
+        }
+        if sortOrder {
+            // Same group: order actually compares these two entities against each other.
+            let shared = ModelSortGroup()
+            occluderInFront.components.set(ModelSortGroupComponent(group: shared, order: 0))
+            occludedPair.components.set(ModelSortGroupComponent(group: shared, order: 1))
         }
 
         var modelEntities: [ModelEntity] = [occludedPair, occluderInFront, holeAlone, redAlone]
@@ -132,13 +162,16 @@ struct Offscreen {
         }
 
         let cameraOutput = try RealityRenderer.CameraOutput(.singleProjection(colorTexture: texture))
-        for frame in 0..<frames {
-            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                try! renderer.updateAndRender(deltaTime: 1.0 / 60, cameraOutput: cameraOutput, onComplete: { _ in done.resume() })
+        do {
+            for frame in 0..<frames {
+                try await render(renderer, cameraOutput: cameraOutput)
+                if frame < frames - 1 && delay > 0 {
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                }
             }
-            if frame < frames - 1 && delay > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            }
+        } catch {
+            print("could not render the scene: \(error)")
+            exit(2)
         }
 
         // Read back via a shared staging texture when the render target itself can't be read directly.
@@ -161,18 +194,68 @@ struct Offscreen {
             readableTexture = texture
         }
 
-        let (hidden, control) = try readPixels(readableTexture, pixelFormat: pixelFormat)
-        print("pixel behind the hole : \(hidden)")
-        print("control (red alone)   : \(control)")
-        try? writePNG(readableTexture, pixelFormat: pixelFormat, to: output)
+        let probes = try readPixels(readableTexture, pixelFormat: pixelFormat)
+        print("pixel behind the hole : \(probes.hidden)")
+        print("control (red alone)   : \(probes.control)")
+        print("background (corner)   : \(probes.background)")
+        if distance >= 0.5 {
+            // Only informative for the distance claim: shows whether the occluded quad's
+            // projection has shrunk toward the image center rather than left the frustum.
+            print("image center           : \(probes.center)")
+        }
+        do {
+            try writePNG(readableTexture, pixelFormat: pixelFormat, to: output)
+        } catch {
+            print("could not write \(output): \(error)")
+            exit(2)
+        }
         print("wrote \(output)")
 
-        let showsRed = hidden.r > 0.5 && hidden.g < 0.3 && hidden.b < 0.3 && hidden.a > 0.1
-        if showsRed {
+        func isRed(_ p: (r: Double, g: Double, b: Double, a: Double)) -> Bool {
+            // Relative, not an absolute threshold on `r`: a linear-encoded red reads much
+            // darker (e.g. r≈0.57) than the same colour in an sRGB-encoded format (r≈0.78), so a
+            // fixed `r > 0.6` cutoff wrongly calls a linear-format red "not red".
+            p.r > 0.3 && p.r > p.g * 2 && p.r > p.b * 2 && p.a > 0.1
+        }
+        func matchesBackground(_ p: (r: Double, g: Double, b: Double, a: Double)) -> Bool {
+            let tolerance = 0.02
+            let b = probes.background
+            func close(_ x: Double, _ y: Double) -> Bool { abs(x - y) <= tolerance }
+            return close(p.r, b.r) && close(p.g, b.g) && close(p.b, b.b) && close(p.a, b.a)
+        }
+
+        guard isRed(probes.control) else {
+            print("INCONCLUSIVE: the red control quad did not render red; the scene did not render as expected.")
+            exit(2)
+        }
+        if isRed(probes.hidden) {
             print("BUG: the red quad is visible through the OcclusionMaterial in front of it.")
             exit(1)
         }
+        guard matchesBackground(probes.hidden) else {
+            print("INCONCLUSIVE: the hole shows neither red nor the background; the scene did not render as expected.")
+            exit(2)
+        }
         print("PASS: the OcclusionMaterial hides the red quad behind it.")
+    }
+
+    static func outputPath(_ arguments: [String]) -> String? {
+        guard let index = arguments.firstIndex(where: { $0 == "--output" || $0.hasPrefix("--output=") }) else { return "offscreen.png" }
+        if arguments[index].hasPrefix("--output=") {
+            return String(arguments[index].dropFirst("--output=".count))
+        }
+        guard index + 1 < arguments.count else { return nil }
+        return arguments[index + 1]
+    }
+
+    static func render(_ renderer: RealityRenderer, cameraOutput: RealityRenderer.CameraOutput) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            do {
+                try renderer.updateAndRender(deltaTime: 1.0 / 60, cameraOutput: cameraOutput, onComplete: { _ in continuation.resume() })
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
     }
 
     static func pixelFormat(named name: String) -> MTLPixelFormat? {
@@ -201,8 +284,13 @@ struct Offscreen {
         }
     }
 
-    /// Reads back two probe pixels as normalized floats, regardless of pixel format.
-    static func readPixels(_ texture: any MTLTexture, pixelFormat: MTLPixelFormat) throws -> (hidden: (r: Double, g: Double, b: Double, a: Double), control: (r: Double, g: Double, b: Double, a: Double)) {
+    /// Reads back the probe pixels as normalized floats, regardless of pixel format.
+    static func readPixels(_ texture: any MTLTexture, pixelFormat: MTLPixelFormat) throws -> (
+        hidden: (r: Double, g: Double, b: Double, a: Double),
+        control: (r: Double, g: Double, b: Double, a: Double),
+        background: (r: Double, g: Double, b: Double, a: Double),
+        center: (r: Double, g: Double, b: Double, a: Double)
+    ) {
         func read(_ x: Int, _ y: Int) -> (r: Double, g: Double, b: Double, a: Double) {
             switch pixelFormat {
             case .rgba16Float:
@@ -232,15 +320,15 @@ struct Offscreen {
                 return (Double(r) / 255, Double(g) / 255, Double(b) / 255, Double(a) / 255)
             }
         }
-        return (read(probe.x, probe.y), read(size * 3 / 4, size / 2))
+        return (read(probe.x, probe.y), read(size * 3 / 4, size / 2), read(backgroundProbe.x, backgroundProbe.y), read(centerProbe.x, centerProbe.y))
     }
 
     static func writePNG(_ texture: any MTLTexture, pixelFormat: MTLPixelFormat, to path: String) throws {
-        var bytes = [UInt8](repeating: 0, count: size * size * 4)
         if pixelFormat == .rgba16Float {
             // Skip float-format PNG export; not needed for the probe comparison.
             return
         }
+        var bytes = [UInt8](repeating: 0, count: size * size * 4)
         texture.getBytes(&bytes, bytesPerRow: size * 4, from: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0)
         var rgba = bytes
         let isBGRA = pixelFormat == .bgra8Unorm || pixelFormat == .bgra8Unorm_srgb
@@ -248,16 +336,27 @@ struct Offscreen {
             for i in stride(from: 0, to: rgba.count, by: 4) { rgba.swapAt(i, i + 2) }
         }
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
-        let canvas = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: space,
-                               bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)!
+        guard let canvas = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue) else {
+            throw ExportError.contextCreationFailed
+        }
         canvas.setFillColor(CGColor(gray: 0.8, alpha: 1))
         canvas.fill(CGRect(x: 0, y: 0, width: size, height: size))
-        let source = CGContext(data: &rgba, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: space,
-                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        canvas.draw(source.makeImage()!, in: CGRect(x: 0, y: 0, width: size, height: size))
+        guard let source = CGContext(data: &rgba, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: space,
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue), let sourceImage = source.makeImage() else {
+            throw ExportError.contextCreationFailed
+        }
+        canvas.draw(sourceImage, in: CGRect(x: 0, y: 0, width: size, height: size))
+        guard let canvasImage = canvas.makeImage() else { throw ExportError.imageCreationFailed }
         let url = URL(fileURLWithPath: path) as CFURL
-        let destination = CGImageDestinationCreateWithURL(url, "public.png" as CFString, 1, nil)!
-        CGImageDestinationAddImage(destination, canvas.makeImage()!, nil)
-        CGImageDestinationFinalize(destination)
+        guard let destination = CGImageDestinationCreateWithURL(url, "public.png" as CFString, 1, nil) else {
+            throw ExportError.destinationCreationFailed
+        }
+        CGImageDestinationAddImage(destination, canvasImage, nil)
+        guard CGImageDestinationFinalize(destination) else { throw ExportError.finalizeFailed }
+    }
+
+    enum ExportError: Error {
+        case contextCreationFailed, imageCreationFailed, destinationCreationFailed, finalizeFailed
     }
 }
