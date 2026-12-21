@@ -47,3 +47,17 @@ format, the hidden pixel exactly matches the red-alone control every time.
 ## Result
 
 **Confirmed.** None of the five pixel formats change the result.
+
+## Fixes carried over from `main`
+
+This branch's harness was rebuilt from the current, fixed `main`/`offscreen`: safe `--output`
+parsing (no crash on a missing filename), a throwing render path (no `try!`), explicit PNG export
+error handling (no `try?`), and a PASS that requires the red control quad to actually render red
+*and* the hole to match a background-only corner probe — not merely "the hole isn't red". Doing
+that exposed a second, genuine bug in the harness itself: the "is this red" check used a fixed
+`r > 0.6` cutoff, which wrongly called the three linear-encoded formats (`bgra8Unorm`,
+`rgba8Unorm`, `rgba16Float`, all reading back r≈0.57) "not red" and printed INCONCLUSIVE, since
+only the two sRGB-encoded formats (r≈0.78) cleared that threshold. Fixed by checking that red
+dominates green/blue by a ratio instead of an absolute level, which holds in both encodings. All
+five formats now correctly report BUG. See `FINDINGS.md` on `main` for the full writeup of the
+`main`/`offscreen` fixes.
